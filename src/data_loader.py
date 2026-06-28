@@ -67,7 +67,8 @@ def load_events(path: str | Path) -> pd.DataFrame:
     events.csv を読み込む。
 
     先頭行に '%geometry:320,320' などのメタデータ行が含まれる場合は
-    自動的にスキップする。
+    自動的にスキップする。スキップ後の最初の行がヘッダか数値データかを
+    自動判定し、ヘッダなしの場合は 'x,y,polarity,timestamp_us' を付与する。
 
     Parameters
     ----------
@@ -82,30 +83,56 @@ def load_events(path: str | Path) -> pd.DataFrame:
     """
     path = Path(path)
 
-    # 先頭行が '%' で始まる場合はスキップ行数を数える
+    # '%' で始まる先頭のメタデータ行をスキップ。
+    # その後の最初の行がヘッダ（文字列）か、データ（数値）かを判定する。
     skip_rows = 0
+    first_data_line = ""
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
-            line = line.strip()
-            if line.startswith("%"):
+            stripped = line.strip()
+            if stripped.startswith("%"):
                 skip_rows += 1
             else:
-                break  # ヘッダ行またはデータ行に到達したら終了
+                first_data_line = stripped
+                break
 
-    df = pd.read_csv(path, skiprows=skip_rows)
+    # 最初のデータ行がヘッダ行（文字列を含む）かどうかを判定する
+    # 先頭フィールドが数値に変換できれば「ヘッダなし」と判断する
+    has_header = True
+    if first_data_line:
+        first_field = first_data_line.split(",")[0].strip()
+        try:
+            float(first_field)
+            # 先頭フィールドが数値 → ヘッダなし形式
+            has_header = False
+        except ValueError:
+            # 先頭フィールドが文字列 → ヘッダあり形式
+            has_header = True
 
-    # カラム名の正規化（timestamp または timestamp_us に対応）
-    rename_map = {}
-    for col in df.columns:
-        if col.lower() in ("timestamp", "timestamp_us", "t"):
-            rename_map[col] = "timestamp_us"
-        elif col.lower() == "x":
-            rename_map[col] = "x"
-        elif col.lower() == "y":
-            rename_map[col] = "y"
-        elif col.lower() in ("polarity", "p", "pol"):
-            rename_map[col] = "polarity"
-    df = df.rename(columns=rename_map)
+    if has_header:
+        # ヘッダあり: pandas に自動でカラム名を解析させる
+        df = pd.read_csv(path, skiprows=skip_rows)
+        # カラム名の正規化（timestamp または timestamp_us に対応）
+        rename_map = {}
+        for col in df.columns:
+            col_lower = col.lower().strip()
+            if col_lower in ("timestamp", "timestamp_us", "t"):
+                rename_map[col] = "timestamp_us"
+            elif col_lower == "x":
+                rename_map[col] = "x"
+            elif col_lower == "y":
+                rename_map[col] = "y"
+            elif col_lower in ("polarity", "p", "pol"):
+                rename_map[col] = "polarity"
+        df = df.rename(columns=rename_map)
+    else:
+        # ヘッダなし: カラム順は x, y, polarity, timestamp_us と仮定する
+        df = pd.read_csv(
+            path,
+            skiprows=skip_rows,
+            header=None,
+            names=["x", "y", "polarity", "timestamp_us"],
+        )
 
     # 型変換
     df["x"] = df["x"].astype(np.int32)
@@ -116,7 +143,10 @@ def load_events(path: str | Path) -> pd.DataFrame:
     # タイムスタンプ昇順でソート
     df = df.sort_values("timestamp_us").reset_index(drop=True)
 
-    logger.info(f"events 読み込み完了: {len(df)} イベント (スキップ行={skip_rows})")
+    logger.info(
+        f"events 読み込み完了: {len(df)} イベント "
+        f"(スキップ行={skip_rows}, ヘッダあり={has_header})"
+    )
     return df
 
 
@@ -143,14 +173,17 @@ def load_landmarks(path: str | Path) -> dict[int, np.ndarray]:
 
     landmarks_per_frame: dict[int, np.ndarray] = {}
     for frame_idx, group in df.groupby("frame_index"):
-        # landmark_index でソートし、座標を抽出
+        # landmark_index でソートし、468点以内のみ使用する
+        # （FACEMESH_TESSELATION のインデックスは 0〜467 の範囲）
         group = group.sort_values("landmark_index")
+        group = group[group["landmark_index"] < 468]
         coords = group[["x_norm", "y_norm", "z_norm"]].to_numpy(dtype=np.float64)
         landmarks_per_frame[int(frame_idx)] = coords
 
+    sample_n = next(iter(landmarks_per_frame.values())).shape[0]
     logger.info(
         f"landmarks 読み込み完了: {len(landmarks_per_frame)} フレーム, "
-        f"各フレームのランドマーク数: {next(iter(landmarks_per_frame.values())).shape[0]}"
+        f"各フレームのランドマーク数: {sample_n}"
     )
     return landmarks_per_frame
 

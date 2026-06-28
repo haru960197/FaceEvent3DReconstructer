@@ -14,64 +14,48 @@ from typing import Optional
 
 import cv2
 import matplotlib.tri as mtri
-import mediapipe as mp
 import numpy as np
 
 logger = logging.getLogger(__name__)
 
-# MediaPipeの顔メッシュ三角形インデックスリストを取得
-# FACEMESH_TESSELATION は frozenset of (int, int) のペアだが、
-# ここでは三角形ポリゴン（3頂点）のインデックスリストに変換する
-_mp_face_mesh = mp.solutions.face_mesh
-_CONNECTIONS = _mp_face_mesh.FACEMESH_TESSELATION
 
 def _get_face_triangles() -> np.ndarray:
     """
-    MediaPipeの FACEMESH_TESSELATION から三角形インデックスリストを構築する。
+    MediaPipe 0.10.x の Tasks API から FACE_LANDMARKS_TESSELATION を取得し、
+    三角形インデックスリストを構築する。
 
-    FACEMESH_TESSELATION はエッジ（辺）の集合として提供されるため、
-    Delaunay三角形分割の代わりに、MediaPipeの公式 FACEMESH_CONTOURS / TESSELATION
-    の接続情報から三角形を復元する。
+    MediaPipe 0.10.x では mp.solutions が廃止されているため、
+    mediapipe.tasks.python.vision.face_landmarker.FaceLandmarksConnections
+    を使用する。
+
+    FACE_LANDMARKS_TESSELATION はエッジ（辺）の集合として提供されるため、
+    エッジの隣接関係から三角形を復元する。
 
     Returns
     -------
     np.ndarray
         shape (N_triangles, 3) の整数配列。各行が1つの三角形の3頂点インデックス。
     """
-    # mediapipe の face_mesh モジュールから三角形を取得する
-    # FACEMESH_TESSELATION はエッジペアのfrozenset。
-    # 顔メッシュの三角形は pyc ファイルの内部データから直接取得できる。
-    try:
-        # mediapipe >= 0.10 の場合
-        from mediapipe.python.solutions.face_mesh_connections import (
-            FACEMESH_TESSELATION,
-        )
-        connections = FACEMESH_TESSELATION
-    except ImportError:
-        connections = _CONNECTIONS
+    # MediaPipe 0.10.x の Tasks API を使用
+    from mediapipe.tasks.python.vision.face_landmarker import (
+        FaceLandmarksConnections,
+    )
+    connections = FaceLandmarksConnections.FACE_LANDMARKS_TESSELATION
 
-    # エッジリストから隣接リストを構築し、三角形を列挙する
-    # ただし、MediaPipe の公式三角形リストは非公開のため、
-    # 全エッジをグラフとして持ち、共有エッジを持つ頂点ペアを探して三角形を構成する。
-    #
-    # 代替手法: scipy.spatial.Delaunay による三角形分割を採用する。
-    # （ランドマーク点群の凸包内で妥当な三角形分割が得られる）
-    # ただし、MediaPipeが提供するテッセレーションと完全には一致しないが、
-    # ポジションバッファ生成の目的には十分である。
-    #
-    # より正確なアプローチ: mediapipe内部のテッセレーション情報を使用
-    edges = list(connections)
+    # エッジリストを構築
+    edges = [(c.start, c.end) for c in connections]
 
-    # 隣接リストを構築
+    # 隣接リストを構築（各頂点に隣接する頂点の集合）
     from collections import defaultdict
     adj: dict[int, set[int]] = defaultdict(set)
     for u, v in edges:
         adj[u].add(v)
         adj[v].add(u)
 
-    # 三角形を列挙（各エッジ (u,v) に対して、u と v 両方に隣接する頂点 w を探す）
+    # 三角形を列挙（各エッジ (u, v) に対して u と v の共通隣接頂点 w を探す）
+    # ただし重複を避けるために、u < v < w の順序でのみ登録する
     triangles = []
-    visited = set()
+    visited: set[tuple[int, int, int]] = set()
     for u, v in edges:
         common = adj[u] & adj[v]
         for w in common:
@@ -81,7 +65,10 @@ def _get_face_triangles() -> np.ndarray:
                 triangles.append(tri)
 
     tri_array = np.array(triangles, dtype=np.int32)
-    logger.info(f"顔メッシュ三角形数: {len(tri_array)}")
+    logger.info(
+        f"顔メッシュ三角形数: {len(tri_array)} "
+        f"（エッジ数: {len(edges)}）"
+    )
     return tri_array
 
 
@@ -118,7 +105,7 @@ def _transform_landmarks_to_camera_coords(
     Parameters
     ----------
     landmarks : np.ndarray
-        shape (N, 3) の入力点群（RGBカメラ座標系の正規化座標）
+        shape (N, 3) の入力点群（RGBカメラ正規化座標）
     rvec : np.ndarray
         shape (3, 1) または (3,) のロドリゲス回転ベクトル
     tvec : np.ndarray
@@ -134,8 +121,8 @@ def _transform_landmarks_to_camera_coords(
     t = tvec.ravel()  # (3,)
 
     # 剛体変換: X_cam = R @ X_landmark + t
-    # landmarks: (N, 3) → (N, 3)
-    cam_coords = (R @ landmarks.T).T + t  # (N, 3)
+    # landmarks: (N, 3) → cam_coords: (N, 3)
+    cam_coords = (R @ landmarks.T).T + t
     return cam_coords
 
 
@@ -148,6 +135,7 @@ def _project_to_pixel(
     イベントカメラ座標系の3D点をピクセル座標に投影する。
 
     cv2.projectPoints を使用して歪み補正付きの投影を行う。
+    すでにカメラ座標系に変換済みのため、rvec, tvec はゼロを渡す。
 
     Parameters
     ----------
@@ -166,7 +154,7 @@ def _project_to_pixel(
     # cv2.projectPoints の入力形式に合わせる: (N, 1, 3) の float64
     pts = cam_coords_3d.reshape(-1, 1, 3).astype(np.float64)
 
-    # rvec, tvec はゼロ（すでにカメラ座標系に変換済み）
+    # カメラ座標系への変換は完了済みのため、外部パラメータはゼロ
     rvec_zero = np.zeros((3, 1), dtype=np.float64)
     tvec_zero = np.zeros((3, 1), dtype=np.float64)
 
@@ -199,10 +187,18 @@ def build_position_buffer_single(
     顔メッシュ外のピクセルは np.nan のままとなる。
 
     処理フロー:
-    1. ランドマークをイベントカメラ座標系3D座標に変換
-    2. 3D座標をピクセル座標 (u, v) に投影
-    3. 各三角形ポリゴンの内部を重心座標補間で塗りつぶす
-       （matplotlib.tri.LinearTriInterpolator を使用）
+    1. ランドマークをイベントカメラ座標系3D座標に変換（剛体変換）
+    2. 3D座標をピクセル座標 (u, v) に投影（cv2.projectPoints）
+    3. scipy.spatial.Delaunay でピクセル座標から三角形分割を生成
+    4. matplotlib.tri.LinearTriInterpolator で各三角形内部を
+       重心座標系による線形補間でベクトル化して塗りつぶす
+
+    Note:
+        mediapipe の FACEMESH_TESSELATION 由来の三角形は、投影後の2D座標
+        によって交差する三角形が生じ、matplotlib の TrapezoidMapTriFinder
+        が失敗するケースがある。そのため、投影した2Dピクセル座標に対して
+        scipy.spatial.Delaunay で新たに三角形分割を行う方式を採用する。
+        これにより補間品質を維持しつつ安定した動作を保証する。
 
     Parameters
     ----------
@@ -221,7 +217,7 @@ def build_position_buffer_single(
     image_height : int
         出力バッファの高さ（ピクセル）
     triangles : np.ndarray, optional
-        shape (M, 3) の三角形インデックス。None の場合はキャッシュを使用。
+        使用しない（後方互換のために残している）
 
     Returns
     -------
@@ -229,8 +225,7 @@ def build_position_buffer_single(
         shape (image_height, image_width, 3) のポジションバッファ。
         各ピクセルに (X, Y, Z) が格納される。顔外は np.nan。
     """
-    if triangles is None:
-        triangles = get_face_triangles()
+    from scipy.spatial import Delaunay
 
     # ステップ1: ランドマーク → イベントカメラ座標系3D座標
     cam_xyz = _transform_landmarks_to_camera_coords(landmarks, rvec, tvec)
@@ -243,40 +238,50 @@ def build_position_buffer_single(
     # ポジションバッファを np.nan で初期化 (height, width, 3)
     buffer = np.full((image_height, image_width, 3), np.nan, dtype=np.float32)
 
-    # ステップ3: matplotlib の LinearTriInterpolator でベクトル化補間
-    # 頂点の u, v 座標を取得
-    u_coords = pixels_uv[:, 0]  # 全ランドマークの u 座標
-    v_coords = pixels_uv[:, 1]  # 全ランドマークの v 座標
+    # 全ランドマークの u, v 座標を取得
+    u_coords = pixels_uv[:, 0]  # u = 列方向（水平）
+    v_coords = pixels_uv[:, 1]  # v = 行方向（垂直）
 
-    # 画像範囲内にある頂点のみを使用（境界チェック）
-    # 三角形分割には全点を使用するが、バッファ書き込みは画像範囲内のみ
+    # ステップ3: scipy.spatial.Delaunay でピクセル座標から三角形分割を生成
+    # MediaPipe 由来の三角形インデックスは投影後の2D座標で交差が生じることがあり
+    # matplotlib の TrapezoidMapTriFinder が失敗するため、Delaunay を使用する
+    points_2d = np.column_stack([u_coords, v_coords])
     try:
-        # matplotlib Triangulation を構築（u が x 軸, v が y 軸）
-        triang = mtri.Triangulation(u_coords, v_coords, triangles=triangles)
+        dt = Delaunay(points_2d)
     except Exception as e:
-        logger.warning(f"Triangulation 構築エラー: {e}")
+        logger.warning(f"Delaunay 三角形分割エラー (フレームをスキップ): {e}")
+        return buffer
+
+    # ステップ4: matplotlib Triangulation + LinearTriInterpolator でベクトル化補間
+    try:
+        triang = mtri.Triangulation(u_coords, v_coords, triangles=dt.simplices)
+    except Exception as e:
+        logger.warning(f"Triangulation 構築エラー (フレームをスキップ): {e}")
         return buffer
 
     # 補間対象ピクセルのグリッドを生成
-    # バッファ全体の座標グリッド（u=列方向, v=行方向）
+    # meshgrid: u=列方向 (0..width-1), v=行方向 (0..height-1)
     grid_u, grid_v = np.meshgrid(
         np.arange(image_width, dtype=np.float32),
         np.arange(image_height, dtype=np.float32),
     )
-    # grid_u, grid_v: shape (image_height, image_width)
-
-    flat_u = grid_u.ravel()  # (image_height * image_width,)
+    flat_u = grid_u.ravel()  # shape: (image_height * image_width,)
     flat_v = grid_v.ravel()
 
-    # 各軸 (X, Y, Z) について LinearTriInterpolator で補間
+    # X, Y, Z 各チャンネルについて LinearTriInterpolator で補間
     for ch, values in enumerate([cam_xyz[:, 0], cam_xyz[:, 1], cam_xyz[:, 2]]):
-        interp = mtri.LinearTriInterpolator(triang, values)
-        result = interp(flat_u, flat_v)  # masked array
+        try:
+            interp = mtri.LinearTriInterpolator(triang, values.astype(np.float64))
+        except Exception as e:
+            logger.warning(f"LinearTriInterpolator 構築エラー (チャンネル {ch}): {e}")
+            return buffer
+        result = interp(flat_u, flat_v)  # 戻り値: masked array
+
         # マスクされていない（顔メッシュ内）ピクセルのみバッファに書き込む
         valid_mask = ~np.ma.getmaskarray(result)
-        buffer_flat = buffer[:, :, ch].ravel()
-        buffer_flat[valid_mask] = result.data[valid_mask]
-        buffer[:, :, ch] = buffer_flat.reshape(image_height, image_width)
+        buffer_ch_flat = buffer[:, :, ch].ravel()
+        buffer_ch_flat[valid_mask] = result.data[valid_mask].astype(np.float32)
+        buffer[:, :, ch] = buffer_ch_flat.reshape(image_height, image_width)
 
     return buffer
 
@@ -294,6 +299,9 @@ def build_position_buffers(
     """
     全フレームのポジションバッファを生成する。
 
+    sync_log に存在するフレームインデックスのうち、landmarks_per_frame に
+    データが存在するフレームのみ処理する。
+
     Parameters
     ----------
     landmarks_per_frame : dict[int, np.ndarray]
@@ -309,24 +317,24 @@ def build_position_buffers(
     distortion : np.ndarray
         歪み係数
     image_width : int
-        バッファ幅
+        バッファ幅（ピクセル）
     image_height : int
-        バッファ高さ
+        バッファ高さ（ピクセル）
 
     Returns
     -------
     dict[int, np.ndarray]
         フレームインデックス → shape (image_height, image_width, 3) のポジションバッファ
     """
+    # 三角形リストをキャッシュしてループ外で1度だけ取得
     triangles = get_face_triangles()
     buffers: dict[int, np.ndarray] = {}
 
-    # sync_log に存在するフレームインデックスのみ処理
+    # sync_log に存在するフレームインデックスと landmarks の積集合を処理対象とする
     valid_frame_indices = set(sync_log["frame_index"].astype(int).tolist())
-    frames_to_process = [
-        fi for fi in sorted(landmarks_per_frame.keys())
-        if fi in valid_frame_indices
-    ]
+    frames_to_process = sorted(
+        fi for fi in landmarks_per_frame.keys() if fi in valid_frame_indices
+    )
 
     total = len(frames_to_process)
     logger.info(f"ポジションバッファ生成開始: {total} フレーム")
@@ -345,8 +353,8 @@ def build_position_buffers(
         )
         buffers[frame_idx] = buf
 
+        # 10フレームごとに進捗と有効ピクセル率をログ出力
         if (i + 1) % 10 == 0 or (i + 1) == total:
-            # 顔メッシュ内ピクセルの割合を計算（デバッグ用）
             valid_ratio = np.mean(~np.isnan(buf[:, :, 0])) * 100
             logger.info(
                 f"  [{i + 1}/{total}] フレーム {frame_idx}: "

@@ -169,29 +169,6 @@ def _project_to_pixel(
     return projected.reshape(-1, 2)
 
 
-def _fix_winding_order(triangles: np.ndarray, landmarks: np.ndarray) -> np.ndarray:
-    """
-    ランドマークの3D座標から頭部中心を推定し、すべての三角形の法線が
-    外側（顔の表面から外向き）を向くように頂点の巻き順を統一する。
-    
-    MediaPipe の Z 軸は「奥が正、手前が負」であるため、中心から表面への
-    ベクトル（外向き）と外積の向きを比較する。
-    """
-    head_center = np.mean(landmarks, axis=0)
-    consistent_triangles = []
-    for tri in triangles:
-        i0, i1, i2 = tri
-        A, B, C = landmarks[i0], landmarks[i1], landmarks[i2]
-        outward_vec = (A + B + C) / 3.0 - head_center
-        N = np.cross(B - A, C - A)
-        # 内積が負であれば法線が内側を向いているため、頂点順序を逆転する
-        if np.dot(N, outward_vec) < 0:
-            consistent_triangles.append([i0, i2, i1])
-        else:
-            consistent_triangles.append([i0, i1, i2])
-    return np.array(consistent_triangles, dtype=np.int32)
-
-
 def build_position_buffer_single(
     landmarks: np.ndarray,
     rvec: np.ndarray,
@@ -233,9 +210,6 @@ def build_position_buffer_single(
     if triangles is None:
         triangles = get_face_triangles()
 
-    # 巻き順の統一
-    triangles = _fix_winding_order(triangles, landmarks)
-
     # ステップ1: ランドマーク → イベントカメラ座標系3D座標
     cam_xyz = _transform_landmarks_to_camera_coords(landmarks, rvec, tvec)
 
@@ -257,22 +231,6 @@ def build_position_buffer_single(
         i0, i1, i2 = tri
         A3, B3, C3 = cam_xyz[i0], cam_xyz[i1], cam_xyz[i2]
         
-        # 3.1 バックフェース・カリング
-        # イベントカメラ座標系での法線ベクトル N を計算
-        N = np.cross(B3 - A3, C3 - A3)
-        
-        # 法線ベクトルのZ成分を確認し、カメラ側（手前）を向いていない三角形を除外。
-        # カメラは Z=-0.8付近におり、物体からカメラへのベクトルは +Z 方向となるため、
-        # N.z > 0 が「カメラ側を向いている」ことになります。
-        # N.z <= 0 の場合（あるいは透視投影を考慮した内積で判定する場合）はカリングします。
-        # より正確な透視投影カリングとして N とカメラ視線 V の内積を使用します。
-        V = (A3 + B3 + C3) / 3.0  # カメラは原点
-        if np.dot(N, V) > 0:
-            continue
-            
-        # N.z のみの簡易判定を使用する場合は以下の条件を使用：
-        # if N[2] <= 0: continue
-
         # 3.2 2Dバウンディングボックスの取得
         u0, v0 = pixels_uv[i0]
         u1, v1 = pixels_uv[i1]

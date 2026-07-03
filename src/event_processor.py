@@ -99,6 +99,8 @@ def assign_3d_coords(
     logger.info(f"全イベント数: {n_events}")
 
     # 結果格納用リスト（有効なイベントのみ追記）
+    result_x = []
+    result_y = []
     result_X = []
     result_Y = []
     result_Z = []
@@ -140,6 +142,7 @@ def assign_3d_coords(
         idx = np.searchsorted(frame_timestamps_ms, t_rgb, side="right")
 
         # 境界処理: idx が 0 または len の場合のクリップ
+        # (t_rgb_first から t_rgb_last の間にあるため、通常は 0 < idx < len になる)
         if idx == 0:
             idx = 1
         elif idx >= len(frame_timestamps_ms):
@@ -184,6 +187,8 @@ def assign_3d_coords(
         # 線形補間で3D座標を決定
         xyz = xyz_prev + alpha * (xyz_next - xyz_prev)
 
+        result_x.append(int(x))
+        result_y.append(int(y))
         result_X.append(float(xyz[0]))
         result_Y.append(float(xyz[1]))
         result_Z.append(float(xyz[2]))
@@ -193,6 +198,8 @@ def assign_3d_coords(
 
     # 結果をDataFrameに変換
     result_df = pd.DataFrame({
+        "x": result_x,
+        "y": result_y,
         "X": result_X,
         "Y": result_Y,
         "Z": result_Z,
@@ -213,7 +220,7 @@ def assign_3d_coords(
     logger.info(f"    - 座標範囲外    : {n_rejected_bounds}")
     logger.info("=" * 60)
 
-    # CSV 出力（ヘッダ: X,Y,Z,timestamp,polarity）
+    # CSV 出力（ヘッダ: x,y,X,Y,Z,timestamp,polarity）
     result_df.to_csv(output_path, index=False, float_format="%.6f")
     logger.info(f"出力完了: {output_path}")
 
